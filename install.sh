@@ -12,12 +12,14 @@
 #   bash -s -- --upgrade    on an installed machine: upgrade to the newest release without asking
 #
 # macOS: run as yourself, never with sudo. On a fresh Mac it ends with Foundry running (supervisor, control plane and hub as launchd agents, the operations engine on,
-# full access CLOSED), /Applications/Foundry.app installed and opened, and your browser on the page where you enrol your first passkey, with the one-time code
-# printed here. In order: checks macOS >= 14 and which CPU this is -> makes sure the Command Line Tools are there (the agent runtime's build needs git) -> downloads and
+# full access CLOSED), /Applications/Foundry.app installed (not opened: its own sign-in window would cover the setup page), your browser on the setup page, and,
+# as the LAST thing printed, one block: what happened, the numbered steps with the one-time setup code inside step 1, and how to get a new code. In order: checks macOS >= 14 and which CPU this is -> makes sure the Command Line Tools are there (the agent runtime's build needs git) -> downloads and
 # verifies the release for this CPU into ~/Library/Application Support/Foundry/src/<rev> (the tree the app's Upgrade sheet points at) -> puts the bun that comes in it
 # under ~/Library/Application Support/Foundry/tools (the OMP agent runtime is a bun program; nothing is fetched for it) -> runs deploy/mac/local-control.sh
 # install --fresh --operations --mac-app from it, which copies the binaries, UI and app into place, builds the pinned OMP runtime (npm tarball, hash-checked) and starts
-# everything -> opens the passkey page. Telegram is optional and not installed (deploy/mac/telegram.sh).
+# everything -> opens the setup page and prints the block. Telegram is optional and not installed (deploy/mac/telegram.sh).
+# Run again on an installed machine where nobody has made a passkey yet (the code expired, the window was closed), it prints the same block with a NEW code instead of
+# "already installed": that is the way to a new code, on macOS and Linux alike.
 #
 # Linux (Ubuntu, and Ubuntu under WSL2 on Windows): run as root (sudo), with systemd running. It downloads and verifies the release for this CPU into
 # /var/lib/foundry/.releases/<rev> and runs deploy/linux/foundry.sh install from it: the instance "default" (its own system user, three systemd system units, everything
@@ -28,6 +30,22 @@
 set -euo pipefail
 say() { printf '\033[1;33m[foundry]\033[0m %s\n' "$*"; }
 die() { echo "foundry install: $*" >&2; exit 1; }
+# The installer's last words: one block a person who has never seen Foundry cannot misread. The steps use the page's own words (components/Passkeys.tsx,
+# components/Login.tsx); the code appears once, inside step 1. $1 says what just happened, $2 is the code, $3 the page's address.
+ending() {
+  printf '\n\033[1m%s\033[0m\n\n' "$1"
+  echo "Next, in your browser at $3:"
+  echo
+  echo "  1. Enter this one-time setup code. It works once, for the next 30 minutes:"
+  echo
+  printf '         \033[1m%s\033[0m\n\n' "$2"
+  echo "  2. Name this key and press \"Create first passkey\". Confirm with your fingerprint, your device PIN, your phone or a security key."
+  echo "  3. Press \"Sign in with passkey\" and confirm once more."
+  echo "  4. Connect the account or API key your agents think with (Anthropic, Codex, Gemini, GitHub Copilot or an API key). Foundry then starts your Foundry Agent."
+  echo
+  echo "Code expired, or the page closed? Run the same install line again: it prints a new code."
+  [[ "$OS" != darwin ]] || echo "The Foundry app is in your Applications folder. Open it after you have signed in."
+}
 
 REPO=${FOUNDRY_RELEASES_REPO:-shyn48/foundry-releases}; API=${FOUNDRY_API:-https://api.github.com}
 LINE="curl -fsSL https://raw.githubusercontent.com/$REPO/main/install.sh"
@@ -63,8 +81,17 @@ asset_url() { grep -oE '"browser_download_url": *"[^"]*"' <<<"$meta" | cut -d'"'
 NAME="foundry-$REV-$OS-$ARCH.tar.gz"; TGZ=$(asset_url "$NAME"); SHA=$(asset_url "$NAME.sha256")
 [[ -n "$TGZ" && -n "$SHA" ]] || die "release $REV has no $NAME and $NAME.sha256 assets: it is not built for this CPU and OS (Foundry publishes darwin-arm64, darwin-amd64, linux-amd64 and linux-arm64; older releases are macOS only)"
 
-# ---- already installed: say so, and offer the upgrade --------------------------------------------------------------------------
+# ---- already installed: nobody has signed in yet -> a new setup code; else say so, and offer the upgrade ---------------------------------
 if [[ "$INSTALLED" == 1 ]]; then
+  # The way to a new code: the installed release's own script arms one while no passkey exists (it exits 3 once one does). A machine installed
+  # from a checkout has no installed release tree here, so it falls through to the usual message.
+  if [[ "$OS" == darwin ]]; then T0="$F/src/$have/deploy/mac/local-control.sh"; else T0="$D/.releases/$have/deploy/linux/foundry.sh"; fi
+  if [[ "$UPGRADE" != 1 && -n "$have" && -x "$T0" ]] && code=$("$T0" arm --code 2>/dev/null) && [[ -n "$code" ]]; then
+    if [[ "$OS" == darwin ]]; then page="http://localhost:${FOUNDRY_HUB_PORT:-4717}"; open "$page" || true
+    else page=$(sed -n 's/^ORIGIN=//p' "$D/default/instance.env" | tail -1); fi
+    ending "Foundry is installed, but nobody has signed in yet. Here is a new setup code." "$code" "$page"
+    exit 0
+  fi
   if [[ "$have" == "$REV" ]]; then say "Foundry is already installed and is the newest release ($REV). Nothing to do."; exit 0; fi
   say "Foundry is already installed${have:+ (revision $have)}; the newest release is $REV. Use upgrade: your projects, agents and passkeys are kept."
   if [[ "$UPGRADE" != 1 ]]; then
@@ -109,16 +136,16 @@ if [[ "$OS" == linux ]]; then
     "$FL" upgrade
     say "upgraded to $REV."
   else
-    "$FL" install
+    FOUNDRY_INSTALLER=1 "$FL" install
     origin=$(sed -n 's/^ORIGIN=//p' "$D/default/instance.env" | tail -1)
-    say "Foundry is running. Register your first passkey: open $origin in your browser (on Windows: in Windows, WSL forwards localhost) and enter this one-time code (it works once, for 30 minutes):"
-    "$FL" arm
-    say "done. After the passkey: Foundry asks for a model login (Settings, Providers) and walks you through your first project and agent. Status: sudo $FL status"
+    code=$("$FL" arm --code)
   fi
   if grep -qi microsoft "${FOUNDRY_OSRELEASE_FILE:-/proc/sys/kernel/osrelease}" 2>/dev/null; then
     say "WSL: Windows stops this Linux about 15 seconds after its last window closes, and Foundry with it; it starts again by itself the next time you open Ubuntu. To keep it running, put these two lines in %UserProfile%\\.wslconfig on Windows, then run wsl --shutdown once:"
     printf '  [general]\n  instanceIdleTimeout=-1\n'
   fi
+  # last, so nothing scrolls it away: the steps, in the browser on the same machine (on Windows: the Windows browser; WSL forwards localhost)
+  [[ "$INSTALLED" == 1 ]] || ending "Foundry is installed and running. Open $origin in your browser (on Windows: in Windows itself; WSL forwards localhost)." "$code" "$origin"
 else
   # ---- macOS bun: the OMP agent runtime is a bun program and its launcher execs the bun it was built with, so one stays at a fixed path. It is the one in the release
   # (no download). Replaced by rename, never overwritten in place: an agent that is running holds the old file open.
@@ -135,16 +162,18 @@ else
     echo "$REV" >"$F/src/.installed"
     say "upgraded to $REV."
   else
-    rc=0; "$LC" install --fresh --operations --mac-app || rc=$?
+    rc=0; FOUNDRY_INSTALLER=1 "$LC" install --fresh --operations --mac-app || rc=$?
     if [[ $rc -ne 0 && $rc -ne 5 ]]; then exit "$rc"; fi
     echo "$REV" >"$F/src/.installed"
-    if [[ $rc -eq 0 ]]; then say "Foundry is running. Register your first passkey now: your browser opens on the page, and this is the one-time code (it works once, for 30 minutes):"
-    else say "Foundry is installed but launchd did not start it (exit 5, above). This is the one-time passkey code for when it runs (it works once, for 30 minutes from now):"; fi
-    "$LC" arm
-    if [[ $rc -ne 0 ]]; then exit "$rc"; fi # launchd refused: nothing to open yet; the summary and the code are above
-    open "http://localhost:${FOUNDRY_HUB_PORT:-4717}" || true
-    open -a "${FOUNDRY_APP_DEST:-/Applications/Foundry.app}" || true
-    say "done. After the passkey: Foundry asks for a model login (Settings, Providers) and walks you through your first project and agent. Telegram is optional: deploy/mac/telegram.sh."
+    code=$("$LC" arm --code)
+    page="http://localhost:${FOUNDRY_HUB_PORT:-4717}"
+    if [[ $rc -ne 0 ]]; then # launchd refused the agents: nothing to open yet; the code is good once they run
+      ending "Foundry is installed, but macOS did not start it (the reason is above). Start it with: \"$LC\" start" "$code" "$page"
+      exit "$rc"
+    fi
+    # The browser only: Foundry.app's own sign-in window would land on top of the setup page this block points at, so the app is opened by the person, after sign-in.
+    open "$page" || true
+    ending "Foundry is installed and running. Your browser is opening on its setup page." "$code" "$page"
   fi
 fi
 # keep this release and the previous one (on macOS the app's Upgrade sheet and RepoRoot point into src/)
